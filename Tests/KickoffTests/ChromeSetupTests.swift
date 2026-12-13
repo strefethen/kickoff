@@ -367,6 +367,19 @@ final class ChromeSetupTests: XCTestCase {
         return (setup, { events }, { sleeps })
     }
 
+    func testPresentationFailurePreservesLoadedWindowWithoutRetry() {
+        for mode in [ChromeSetupMode.single, .split] {
+            let (setup, events, sleeps) = retryingSetup { _, session in
+                session.setupError = ChromePresentationFailure(cause: StubError.verify)
+            }
+            XCTAssertThrowsError(try setup.setup(mode: mode)) { error in
+                XCTAssertTrue(error is ChromePresentationFailure)
+            }
+            XCTAssertEqual(events(), [mode == .split ? "setup:1" : "single:1"])
+            XCTAssertEqual(sleeps(), 0)
+        }
+    }
+
     func testFailedFirstAttemptIsClosedThenRetriedToSuccess() throws {
         for mode in [ChromeSetupMode.single, .split] {
             let log = FakeLog()
@@ -432,6 +445,18 @@ final class ChromeSetupTests: XCTestCase {
             XCTAssertTrue(String(describing: error).hasSuffix("One Chrome window Kickoff opened could not be closed."))
         }
         XCTAssertEqual(events().filter { $0.hasPrefix("setup:") }.count, 1)
+    }
+
+    func testUnavailableSplitCommandClosesWindowWithoutRetry() {
+        let (setup, events, sleeps) = retryingSetup() { _, session in
+            session.setupError = SetupStepFailure(
+                step: "Create split view",
+                cause: ChromeSplitCommandUnavailable.unavailable
+            )
+        }
+        XCTAssertThrowsError(try setup.setup(mode: .split))
+        XCTAssertEqual(events(), ["setup:1", "close:1"])
+        XCTAssertEqual(sleeps(), 0)
     }
 
     func testNoRetryForPermissionProblems() {

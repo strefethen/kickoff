@@ -961,6 +961,16 @@ final class ChromeLayoutTests: XCTestCase {
         XCTAssertEqual(clock.sleeps, [])
     }
 
+    func testFullScreenContentRequiresContiguousChromeBarsOnSameDisplay() {
+        let display = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
+        let content = CGRect(x: -1920, y: 87, width: 1920, height: 993)
+        let tabs = CGRect(x: -1920, y: 0, width: 1920, height: 41)
+        let toolbar = CGRect(x: -1920, y: 41, width: 1920, height: 46)
+        XCTAssertTrue(ChromeLayout.coversDisplay(content: content, bars: [tabs, toolbar], display: display))
+        XCTAssertFalse(ChromeLayout.coversDisplay(content: content, bars: [tabs], display: display))
+        XCTAssertFalse(ChromeLayout.coversDisplay(content: content, bars: [tabs, toolbar.offsetBy(dx: 1920, dy: 0)], display: display))
+    }
+
     func testContainedButIncorrectFullScreenFrameNeverCompletes() throws {
         let chrome = FakeChrome()
         chrome.fullScreenReads = [.value(false), .value(true)]
@@ -1096,7 +1106,6 @@ final class ChromeLayoutTests: XCTestCase {
             node(chrome.rightPage, role: "AXWebArea", url: "https://www.hulu.com/watch", depth: 1),
             node(chrome.window, role: kAXRadioButtonRole, description: "Juego - Vista izquierda", value: "1", classes: [ChromeViewClass.tab]),
             node(chrome.replacementWindow, role: kAXRadioButtonRole, description: "Juego - Vista derecha", value: "1", classes: [ChromeViewClass.tab]),
-            node(chrome.window, role: kAXPopUpButtonRole, classes: [ChromeViewClass.splitButton]),
             node(chrome.window, role: kAXSliderRole, description: "Controlador de cambio de tamaño", classes: [ChromeViewClass.splitResizeHandle]),
         ]
     }

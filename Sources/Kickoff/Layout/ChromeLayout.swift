@@ -9,9 +9,14 @@ protocol ChromeLayoutAccessing: ChromeAccessibilityAccessing {
 extension ChromeAccessibilityClient: ChromeLayoutAccessing {}
 
 enum ChromeViewClass {
-    static let splitButton = "SplitTabsToolbarButton"
     static let splitResizeHandle = "MultiContentsResizeHandle"
     static let tab = "Tab"
+}
+
+enum ChromeSplitCommandUnavailable: Error, CustomStringConvertible {
+    case unavailable
+
+    var description: String { "Chrome’s Add Tab to New Split View command is unavailable in the setup window." }
 }
 
 /// Native AX setup. Each run owns only the new Chrome window it creates.
@@ -231,11 +236,32 @@ final class ChromeLayout {
         guard pageURLs(window).count == 1 else {
             throw AccessibilityFailure("Split creation requires a single page.")
         }
-        let buttons = window.nodes.filter { $0.role == kAXButtonRole && $0.domClassList.contains(ChromeViewClass.splitButton) }
-        guard buttons.count == 1, let button = buttons.first else {
-            throw AccessibilityFailure("Chrome's split-view button is unavailable. Update Google Chrome to a version with split view.")
+        try raiseWindow()
+        guard let menuBar = try chrome.attribute(chrome.application, kAXMenuBarAttribute),
+              CFGetTypeID(menuBar) == AXUIElementGetTypeID() else {
+            throw ChromeSplitCommandUnavailable.unavailable
         }
-        try performAction(kAXPressAction, on: button.element)
+        let menuNodes = try chrome.inspect(
+            menuBar as! AXUIElement, maximumNodes: 2_000, maximumDepth: 20, timeout: 8,
+            stopDescending: { node in
+                (node.role == kAXMenuBarItemRole && node.title != "Tab") || node.role == kAXMenuItemRole
+            }
+        )
+        let commands = menuNodes.filter {
+            $0.role == kAXMenuItemRole && $0.title == "Add Tab to New Split View"
+        }
+        guard commands.count == 1, let command = commands.first,
+              try chrome.attribute(command.element, kAXEnabledAttribute) as? Bool == true,
+              try chrome.advertisedActions(command.element).contains(kAXPressAction) else {
+            throw ChromeSplitCommandUnavailable.unavailable
+        }
+        _ = try target.validate()
+        guard isElement(try chrome.attribute(chrome.application, kAXMainWindowAttribute), equalTo: window.element),
+              isElement(try chrome.attribute(chrome.application, kAXFocusedWindowAttribute), equalTo: window.element) else {
+            throw AccessibilityFailure("Chrome’s setup window lost focus before creating split view.")
+        }
+        let result = chrome.performOnce(kAXPressAction, on: command.element)
+        log(["event": kAXPressAction, "result": result.rawValue])
         _ = try waitForWindow(seconds: 8) {
             self.hasSplit($0) && self.pageURLs($0).count == 2
         }
@@ -261,31 +287,30 @@ final class ChromeLayout {
 
     func setup() throws {
         try configureSplitWindow(frame: nil)
-        try step("Enter full screen") { try enterFullScreen() }
-        let final = try currentTargetWindow()
-        let finalURLs = pageURLs(final)
-        guard hasSplit(final), finalURLs.count == 2 else {
-            throw AccessibilityFailure("Final Chrome layout could not be verified.")
-        }
-        if let failure = website.redirectFailure(for: finalURLs) {
-            throw AccessibilityFailure(failure)
-        }
-        log(["event": "setup-complete", "chromePID": chrome.pid, "display": monitor.name, "urls": finalURLs])
+        try presentLoadedWindow(split: true)
     }
 
     func setupSingleWindow() throws {
         try step("Create window on \(monitor.name)") { _ = try prepare() }
         try step("Load website page") { try browseActiveWebsite(expectedPages: 1) }
-        try step("Enter full screen") { try enterFullScreen() }
-        let final = try currentTargetWindow()
-        let finalURLs = pageURLs(final)
-        guard !hasSplit(final), finalURLs.count == 1 else {
-            throw AccessibilityFailure("Final single-window Chrome layout could not be verified.")
+        try presentLoadedWindow(split: false)
+    }
+
+    private func presentLoadedWindow(split: Bool) throws {
+        do {
+            try step("Enter full screen") { try enterFullScreen() }
+            let final = try currentTargetWindow()
+            let finalURLs = pageURLs(final)
+            guard hasSplit(final) == split, finalURLs.count == (split ? 2 : 1) else {
+                throw AccessibilityFailure("Final Chrome layout could not be verified.")
+            }
+            if let failure = website.redirectFailure(for: finalURLs) {
+                throw AccessibilityFailure(failure)
+            }
+            log(["event": "setup-complete", "chromePID": chrome.pid, "display": monitor.name, "urls": finalURLs])
+        } catch {
+            throw ChromePresentationFailure(cause: error)
         }
-        if let failure = website.redirectFailure(for: finalURLs) {
-            throw AccessibilityFailure(failure)
-        }
-        log(["event": "setup-complete", "chromePID": chrome.pid, "display": monitor.name, "urls": finalURLs])
     }
 
     func setupSplitWindow(frame: CGRect) throws {
@@ -486,7 +511,11 @@ final class ChromeLayout {
                     guard display.bounds.contains(frame) else {
                         throw AccessibilityFailure("The setup window is no longer on \(monitor.name).")
                     }
-                    if isFullScreen, matchesFrame(frame, expected) { return }
+                    if isFullScreen {
+                        if matchesFrame(frame, expected) { return }
+                        let bars = windows.filter { !CFEqual($0, window) }.compactMap { try? rect($0) }
+                        if Self.coversDisplay(content: frame, bars: bars, display: expected) { return }
+                    }
                 } catch let failure as AccessibilityFailure where failure.axError == .invalidUIElement {
                     // Chrome may briefly invalidate the listed element while
                     // moving that same window into its full-screen space.
@@ -495,6 +524,18 @@ final class ChromeLayout {
             sleep(0.2)
         } while now() < deadline
         throw AccessibilityFailure("Chrome did not finish the setup step. No action was repeated.")
+    }
+
+    static func coversDisplay(content: CGRect, bars: [CGRect], display: CGRect) -> Bool {
+        guard content.width == display.width, content.minX == display.minX,
+              content.maxY == display.maxY, content.height > display.height / 2 else { return false }
+        var top = content.minY
+        for bar in bars.sorted(by: { $0.maxY > $1.maxY }) where
+            bar.minX == display.minX && bar.width == display.width &&
+            bar.height > 0 && bar.maxY == top && display.contains(bar) {
+            top = bar.minY
+        }
+        return top == display.minY
     }
 
     private enum FrameWriteOrder {
@@ -636,11 +677,8 @@ final class ChromeLayout {
         let splitTabs = window.nodes.filter {
             $0.role == kAXRadioButtonRole && $0.domClassList.contains(ChromeViewClass.tab) && $0.value == "1"
         }
-        let arrangeButtons = window.nodes.filter {
-            $0.role == kAXPopUpButtonRole && $0.domClassList.contains(ChromeViewClass.splitButton)
-        }
         let handles = window.nodes.filter { $0.domClassList.contains(ChromeViewClass.splitResizeHandle) }
-        return splitTabs.count == 2 && arrangeButtons.count == 1 && handles.count == 1
+        return splitTabs.count == 2 && handles.count == 1
     }
 
     private func snapshot(_ window: AXUIElement) throws -> ChromeWindowSnapshot {

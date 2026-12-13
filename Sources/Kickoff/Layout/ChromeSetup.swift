@@ -43,6 +43,14 @@ struct SetupStepFailure: Error, CustomStringConvertible {
     }
 }
 
+struct ChromePresentationFailure: Error, CustomStringConvertible {
+    let cause: Error
+
+    var description: String {
+        "\(cause)\n\nKickoff left the loaded Chrome window alone. You can continue watching or enter full screen manually."
+    }
+}
+
 struct ChromeSetupFailure: Error, CustomStringConvertible {
     let cause: Error
     let unclosedWindows: Int
@@ -120,6 +128,7 @@ final class ChromeSetup {
 
     static func isRetryable(_ error: Error) -> Bool {
         let error = SetupStepFailure.rootCause(of: error)
+        if error is ChromeSplitCommandUnavailable { return false }
         if let scripting = error as? ChromeScriptingFailure {
             return scripting.kind != .notPermitted && scripting.kind != .timedOut
         }
@@ -147,6 +156,10 @@ final class ChromeSetup {
             }
         } catch {
             log.record("setup-failed mode=\(mode) attempt=\(attempt) error=\(String(describing: error).replacingOccurrences(of: "\n", with: " "))")
+            if error is ChromePresentationFailure {
+                log.record("setup-preserved mode=\(mode) attempt=\(attempt)")
+                throw error
+            }
             var closedWindows = 0
             var unclosedWindows = SetupStepFailure.rootCause(of: error) is ChromeWindowLeftOpen ? 1 : 0
             for created in sessions.reversed() {
